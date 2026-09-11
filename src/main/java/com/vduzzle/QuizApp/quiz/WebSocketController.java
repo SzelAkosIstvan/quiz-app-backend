@@ -3,6 +3,7 @@ package com.vduzzle.QuizApp.quiz;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.antlr.v4.runtime.misc.Pair;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.messaging.handler.annotation.MessageMapping;
 import org.springframework.messaging.handler.annotation.Payload;
@@ -10,7 +11,10 @@ import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Controller;
 import com.vduzzle.QuizApp.dbo.Question;
 
-import java.util.List;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
 
 @Controller
 public class WebSocketController {
@@ -23,6 +27,8 @@ public class WebSocketController {
 
     @Autowired
     private ObjectMapper objectMapper;
+
+    private Map<String, Integer> votes = new HashMap<>();
 
     /**
      * Tanár indít egy új kvízt.
@@ -66,7 +72,8 @@ public class WebSocketController {
         QuizManager.QuizSession session = quizManager.getQuizSession(quizCode);
         if (session != null) {
             System.out.println("new submission:"+ answer);
-            messagingTemplate.convertAndSend("/topic/teacher/" + session.getTeacherId() + "/answers", answer);
+            votes.merge(answer.toLowerCase(), 1, Integer::sum);
+            messagingTemplate.convertAndSend("/topic/teacher/" + session.getTeacherId() + "/answers", votes);
         }
     }
 
@@ -94,7 +101,16 @@ public class WebSocketController {
                         possibleAnswers[currentIndex],
                         imgLinks[currentIndex]
                 );
+                votes.clear();
+                Arrays.stream(possibleAnswers[currentIndex])
+                        .filter(Objects::nonNull)
+                        .map(String::trim)
+                        .map(String::toLowerCase)
+                        .forEach(answerStr -> {
+                            votes.put(answerStr, 0);
+                        });
                 messagingTemplate.convertAndSend("/topic/quiz/" + quizCode + "/question" , questionData);
+                messagingTemplate.convertAndSend("/topic/teacher/" + session.getTeacherId() + "/answers", votes);
                 //quizManager.stepWithTestID();
             }
         }
