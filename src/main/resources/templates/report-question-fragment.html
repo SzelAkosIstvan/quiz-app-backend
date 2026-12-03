@@ -1,0 +1,23 @@
+<div xmlns:th="http://www.thymeleaf.org" class="question-block">
+    <div class="question-title">
+        <span th:text="${questionNumber} + '. '"></span>
+        <span th:text="${questionText}">Kérdés</span>
+    </div>
+    <div class="correct">
+        Helyes válasz: <span th:text="${correctAnswer}">Helyes válasz</span>
+    </div>
+    <table>
+        <thead>
+        <tr>
+            <th>Válasz</th>
+            <th>Szavazatok</th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr th:each="entry : ${votes}">
+            <td th:text="${entry.key}"></td>
+            <td th:text="${entry.value}"></td>
+        </tr>
+        </tbody>
+    </table>
+</div>

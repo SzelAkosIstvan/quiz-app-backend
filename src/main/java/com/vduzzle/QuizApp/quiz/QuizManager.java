@@ -1,7 +1,11 @@
 package com.vduzzle.QuizApp.quiz;
 
+import java.io.File;
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -12,7 +16,7 @@ import org.springframework.stereotype.Service;
 @Service
 public class QuizManager {
 
-    private static Map<String, QuizSession> activeQuizzes = new HashMap<>();
+    private static Map<String, QuizSession> activeQuizzes = new ConcurrentHashMap<>();
     private static Connection connection;
 
     @Value("${spring.datasource.url}")
@@ -57,9 +61,9 @@ public class QuizManager {
         return 0;
     }
 
-    public static void startNewQuiz(String quizCode, String quizId, String teacherId) {
-        activeQuizzes.put(quizCode, new QuizSession(quizId, teacherId));
-        //itt hozd letre a kerdes es valaszokat
+    public static void startNewQuiz(String quizCode, String quizId, String teacherId, File storage) {
+        QuizSession session = new QuizSession(quizId, teacherId, storage);
+        activeQuizzes.put(quizCode, session);
     }
 
     public void pauseQuiz(String quizCode) {
@@ -137,19 +141,34 @@ public class QuizManager {
         private List<List<String>> quizanswers;
         private List<String> quizcorrectanswers;
         private List<String> quizimageskeys = new LinkedList<>();
+        private Set<String> answeredStudentIds;
+        private File storage;
+        private boolean pdfExportEnabled;
         @Getter
         private int currentQuestionIndex = 0;
+
+        private final ExecutorService fileWriterExecutor = Executors.newSingleThreadExecutor();
+        private final ConcurrentHashMap<String, Integer> votes = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<String, Integer> studentScores = new ConcurrentHashMap<>();
+
+        private volatile long questionStartTimeMillis = 0L; // Mikor küldtük ki az aktuális kérdést
+        public void startQuestionTimer() {
+            this.questionStartTimeMillis = System.currentTimeMillis();
+        }
 
         public void NextQuestionIndex() {
             currentQuestionIndex++;
         }
 
-        public QuizSession(String quizId, String teacherId) {
+        public QuizSession(String quizId, String teacherId, File storage) {
             this.quizId = quizId;
             this.teacherId = teacherId;
             this.quizquestions = new ArrayList<>();
             this.quizanswers = new ArrayList<>();
             this.quizcorrectanswers = new ArrayList<>();
+            this.answeredStudentIds = ConcurrentHashMap.newKeySet();
+            this.storage = storage;
+            pdfExportEnabled = (storage != null);
             String answerGroupId = "";
             String query2;
             String query = "SELECT Question, AnswerGroupID, ImageKey FROM questions WHERE QuizID::varchar = ?";
@@ -229,6 +248,78 @@ public class QuizManager {
 
         public List<String> getQuizimageskeys() {
             return quizimageskeys;
+        }
+
+        public boolean isPdfExportEnabled() {
+            return pdfExportEnabled;
+        }
+
+        public File getStorage() {
+            return storage;
+        }
+
+        public void submitFileTask(Runnable task) {
+            if (!fileWriterExecutor.isShutdown()) {
+                fileWriterExecutor.submit(task);
+            }
+        }
+
+        public void shutdownFileWriter() {
+            fileWriterExecutor.shutdown();
+        }
+
+        public void resetVotesForQuestion(String[] possibleAnswers) {
+            votes.clear();
+            answeredStudentIds.clear();
+            if (possibleAnswers != null) {
+                Arrays.stream(possibleAnswers)
+                        .filter(Objects::nonNull)
+                        .map(String::trim)
+                        .map(String::toLowerCase)
+                        .filter(s -> !s.isEmpty())
+                        .forEach(answer -> votes.put(answer, 0));
+            }
+        }
+
+        private int calculatePoints(boolean isCorrect) {
+            if (!isCorrect) {
+                return 0;
+            }
+            long elapsedMillis = System.currentTimeMillis() - this.questionStartTimeMillis;
+            if (elapsedMillis < 0) elapsedMillis = 0;
+
+            // Példa képlet: Alap 500 pont + max 500 gyorsasági bónusz (20 másodperc alatt csökken 0-ra)
+            int basePoints = 500;
+            int maxTimeBonus = 500;
+            long maxQuestionTimeMs = 20_000L;
+
+            int timeBonus = (int) Math.max(0, maxTimeBonus - ((elapsedMillis * maxTimeBonus) / maxQuestionTimeMs));
+            return basePoints + timeBonus;
+        }
+
+        public boolean recordVote(String studentId, String answer, String correctAnswer) {
+            if (answer == null) return false;
+            if (!answeredStudentIds.add(studentId)) return false;
+            String normalizedAnswer = answer.trim().toLowerCase();
+            votes.computeIfPresent(normalizedAnswer, (key, count) -> count + 1);
+            boolean isCorrect = correctAnswer != null && normalizedAnswer.equals(correctAnswer.trim().toLowerCase());
+            int earnedPoints = calculatePoints(isCorrect);
+            studentScores.merge(studentId, earnedPoints, Integer::sum);
+            return true;
+        }
+
+        public boolean recordTypedAnswer(String studentId, String answer, String correctAnswer) {
+            if (answer == null) return false;
+            if (!answeredStudentIds.add(studentId)) return false;
+            votes.merge(answer, 1, Integer::sum);
+            boolean isCorrect = correctAnswer != null && answer.trim().equalsIgnoreCase(correctAnswer.trim());
+            int earnedPoints = calculatePoints(isCorrect);
+            studentScores.merge(studentId, earnedPoints, Integer::sum);
+            return true;
+        }
+
+        public Map<String, Integer> getVotesSnapshot() {
+            return new HashMap<>(votes);
         }
     }
 }
