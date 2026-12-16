@@ -41,6 +41,58 @@ public class User {
         }
     }
 
+    public User(String id, boolean temp) throws UserNotFoundException{
+        try (Connection conn = DatabaseConfig.getStaticDataSource().getConnection()) {
+            String username = id.trim();
+            Boolean isTeacher = false;
+            if (username.endsWith(".q")) {
+                isTeacher = true;
+                username = username.substring(0, username.length() - 2);
+            }
+
+            Boolean alreadyExists;
+
+            String preCheckQuery = "SELECT username, image, isTeacher FROM users WHERE id::varchar = ?";
+            try (PreparedStatement stmt = conn.prepareStatement(preCheckQuery)) {
+                stmt.setString(1, id.trim());
+                try (ResultSet rs = stmt.executeQuery()) {
+                    if (rs.next()) {
+                        this.userID = id;
+                        this.username = rs.getString("username");
+                        this.image = rs.getString("image");
+                        this.isTeacher = rs.getBoolean("isTeacher");
+                        alreadyExists = true;
+                    } else {
+//                        throw new UserNotFoundException("User does not exist with ID: " + id);
+                        alreadyExists = false;
+                    }
+                } catch (SQLException e) { // | UserNotFoundException e) {
+                    throw new RuntimeException(e);
+                }
+            }
+
+            if (!alreadyExists) {
+                String query = "INSERT INTO users (id, username, image, isTeacher) VALUES (?, ?, ?, ?)";
+                try (PreparedStatement stmt = conn.prepareStatement(query)) {
+                    stmt.setString(1, username.trim());
+                    stmt.setString(2, username.trim());
+                    stmt.setString(3, username.trim());
+                    stmt.setBoolean(4, isTeacher);
+                    if (stmt.executeUpdate() > 0) {
+                        this.userID = username.trim();
+                        this.username = username.trim();
+                        this.image = username.trim();
+                        this.isTeacher = isTeacher;
+                    }
+                } catch (SQLException e) {
+                    throw new RuntimeException("Database error occurred", e);
+                }
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Database error occurred", e);
+        }
+    }
+
     public void setImage(String updatedUserID, String image) {
         if (updatedUserID == null || updatedUserID.trim().isEmpty()) {
             throw new IllegalArgumentException("User ID cannot be null or empty");

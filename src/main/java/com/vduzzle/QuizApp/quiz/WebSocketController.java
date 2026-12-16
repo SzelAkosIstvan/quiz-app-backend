@@ -5,19 +5,14 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.vduzzle.QuizApp.Service.FileService;
 import jakarta.annotation.PreDestroy;
-import org.joda.time.LocalDate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.messaging.handler.annotation.MessageMapping;
 import org.springframework.messaging.handler.annotation.Payload;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Controller;
-import com.vduzzle.QuizApp.dbo.Question;
 
 import java.io.File;
-import java.util.Arrays;
-import java.util.HashMap;
-import java.util.Map;
-import java.util.Objects;
+import java.util.*;
 import java.util.concurrent.*;
 
 @Controller
@@ -47,7 +42,7 @@ public class WebSocketController {
     private static class PendingQuiz {
         final String teacherId;
         final String quizId;
-        final long deadlineMillis;
+        long deadlineMillis;
         int attemptCount = 0;
         File storage;
 
@@ -58,6 +53,37 @@ public class WebSocketController {
         }
     }
 
+    private String cleanCode(String raw) {
+        return raw == null ? "" : raw.replace("\"", "").trim();
+    }
+
+    private String getTextField(JsonNode json, String field) {
+        JsonNode node = json.get(field);
+        return (node == null || node.isNull()) ? null : node.asText();
+    }
+
+    private String getAnswerField(JsonNode json, String field) {
+        JsonNode node = json.get(field);
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        return node.isTextual() ? node.asText() : node.toString();
+    }
+
+    private Map<String, Object> buildQuestionPayload(
+            String questionText,
+            String[] possibleAnswers,
+            String imageLink,
+            String questionType
+    ) {
+        Map<String, Object> payload = new HashMap<>();
+        payload.put("questionText", questionText);
+        payload.put("possibleAnswers", possibleAnswers);
+        payload.put("imageLink", imageLink);
+        payload.put("questionType", questionType);
+        return payload;
+    }
+
     private void handleFailedOrTimeoutQuiz(String quizCode, String reason) {
         PendingQuiz failedQuiz = pendingQuizzes.remove(quizCode);
         if (failedQuiz != null) {
@@ -65,6 +91,7 @@ public class WebSocketController {
             deleteDirectory(failedQuiz.storage);
             quizManager.endQuiz(quizCode);
             messagingTemplate.convertAndSend("/topic/teacher/" + failedQuiz.teacherId + "/error", reason);
+            messagingTemplate.convertAndSend("/topic/quiz/" + quizCode + "/error", reason);
         }
     }
 
@@ -83,24 +110,94 @@ public class WebSocketController {
     /**
      * Tanár indít egy új kvízt.
      */
-    @MessageMapping("/start-quiz")
-    public void startQuiz(QuizStartRequest request) {
-        String quizCode = QuizCodeGenerator.generateQuizCode();
+    @MessageMapping("/attemp-start-quiz")
+    public void attemptStartQuiz(QuizStartRequest request) {
         PendingQuiz pendingQuiz = new PendingQuiz(request.getTeacherId(), request.getQuizId(), 60_000);
-        pendingQuizzes.put(quizCode, pendingQuiz);
+        String quizCode;
+        do {
+            quizCode = QuizCodeGenerator.generateQuizCode();
+        } while (quizManager.getQuizSession(quizCode) != null
+                || pendingQuizzes.putIfAbsent(quizCode, pendingQuiz) != null);
+
+        messagingTemplate.convertAndSend("/topic/teacher/" + pendingQuiz.teacherId + "/quiz-code", quizCode);
+    }
+
+    @MessageMapping("/start-quiz")
+    public void startQuiz(@Payload String payload) throws JsonProcessingException {
+        JsonNode json = objectMapper.readTree(payload);
+        String quizCode = getTextField(json, "quizCode");
+        if (quizCode == null || quizCode.isBlank()) {
+            return;
+        }
+        PendingQuiz pending = pendingQuizzes.get(quizCode);
+        if (pending != null) {
+            pending.deadlineMillis = System.currentTimeMillis() + 15_000;
+        }
         scheduler.submit(() -> tryStartQuiz(quizCode));
+    }
+
+    @MessageMapping("/reconnect-quiz")
+    public void reconnectQuiz(@Payload String payload) throws JsonProcessingException {
+        JsonNode json = objectMapper.readTree(payload);
+        String quizCode = getTextField(json, "quizCode");
+        String teacherId = getTextField(json, "teacherId");
+        if (quizCode == null || teacherId == null) {
+            return;
+        }
+
+        // 1. Still waiting in lobby
+        PendingQuiz pending = pendingQuizzes.get(quizCode);
+        if (pending != null && Objects.equals(pending.teacherId, teacherId)) {
+            return;
+        }
+
+        // 2. Active quiz session
+        QuizManager.QuizSession session = quizManager.getQuizSession(quizCode);
+        if (session != null && Objects.equals(session.getTeacherId(), teacherId)) {
+            synchronized (session) {
+                if (session.isActive()) {
+                    String[] questions = quizManager.getQuizQuestions(quizCode);
+                    String[][] answers = quizManager.getQuizAnswers(quizCode);
+                    String[] images = quizManager.getQuizImages(quizCode);
+                    String[] types = quizManager.getQuestionTypes(quizCode);
+                    int currentIdx = quizManager.getNextQuestionID(quizCode) - 1;
+
+                    if (currentIdx >= 0
+                            && currentIdx < questions.length
+                            && currentIdx < answers.length
+                            && currentIdx < images.length
+                            && currentIdx < types.length) {
+                        Map<String, Object> currentQ = buildQuestionPayload(
+                                questions[currentIdx],
+                                answers[currentIdx],
+                                images[currentIdx],
+                                types[currentIdx]
+                        );
+                        messagingTemplate.convertAndSend("/topic/quiz/" + quizCode + "/question", currentQ);
+                        messagingTemplate.convertAndSend("/topic/teacher/" + teacherId + "/answers", session.getVotesSnapshot());
+                    }
+                    return;
+                }
+            }
+        }
+
+        // 3. Expired or not found -> tell frontend to clear localStorage and open a new lobby
+        messagingTemplate.convertAndSend("/topic/teacher/" + teacherId + "/quiz-invalid", quizCode);
     }
 
     private void tryStartQuiz(String quizCode) {
         PendingQuiz pendingQuiz = pendingQuizzes.get(quizCode);
-
         if (pendingQuiz == null) {
             return;
         }
 
         if (System.currentTimeMillis() > pendingQuiz.deadlineMillis) {
-            StorageWarningResponse warning = new StorageWarningResponse(quizCode, "Nem tudjuk menteni jelenleg a válaszokat PDF formátumban. Ha szeretnéd folytatni mentés nélkül, elindíthatod a kvízt.");
+            StorageWarningResponse warning = new StorageWarningResponse(
+                    quizCode,
+                    "Nem tudjuk menteni jelenleg a válaszokat PDF formátumban. Ha szeretnéd folytatni mentés nélkül, elindíthatod a kvízt."
+            );
             messagingTemplate.convertAndSend("/topic/teacher/" + pendingQuiz.teacherId + "/storage-warning", warning);
+            scheduler.schedule(() -> handleFailedOrTimeoutQuiz(quizCode, "A válaszadási idő lejárt."), 2, TimeUnit.MINUTES);
             return;
         }
 
@@ -109,8 +206,9 @@ public class WebSocketController {
 
         try {
             if (pendingQuiz.storage == null) {
-                pendingQuiz.storage = fileService.createTempDirectory(pendingQuiz.teacherId+quizCode+java.time.LocalDate.now());
-
+                pendingQuiz.storage = fileService.createTempDirectory(
+                        pendingQuiz.teacherId + quizCode + java.time.LocalDate.now()
+                );
                 if (pendingQuiz.storage == null) {
                     throw new RuntimeException("Failed to create temporary directory");
                 }
@@ -125,31 +223,36 @@ public class WebSocketController {
         } catch (Exception e) {
             long retryDelayMs = 5000;
             if (System.currentTimeMillis() + retryDelayMs < pendingQuiz.deadlineMillis) {
-                messagingTemplate.convertAndSend("/topic/teacher/" + pendingQuiz.teacherId + "/status", "Indítás sikertelen, újrapróbálkozás (" + pendingQuiz.attemptCount + ")...");
+                messagingTemplate.convertAndSend(
+                        "/topic/teacher/" + pendingQuiz.teacherId + "/status",
+                        "Indítás sikertelen, újrapróbálkozás (" + pendingQuiz.attemptCount + ")..."
+                );
                 scheduler.schedule(() -> tryStartQuiz(quizCode), retryDelayMs, TimeUnit.MILLISECONDS);
             } else {
-                StorageWarningResponse warning = new StorageWarningResponse(quizCode, "Nem tudjuk menteni jelenleg a válaszokat PDF formátumban. Ha szeretnéd folytatni mentés nélkül, elindíthatod a kvízt.");
+                StorageWarningResponse warning = new StorageWarningResponse(
+                        quizCode,
+                        "Nem tudjuk menteni jelenleg a válaszokat PDF formátumban. Ha szeretnéd folytatni mentés nélkül, elindíthatod a kvízt."
+                );
                 messagingTemplate.convertAndSend("/topic/teacher/" + pendingQuiz.teacherId + "/storage-warning", warning);
+                scheduler.schedule(() -> handleFailedOrTimeoutQuiz(quizCode, "A válaszadási idő lejárt."), 2, TimeUnit.MINUTES);
             }
-            scheduler.schedule(() -> handleFailedOrTimeoutQuiz(quizCode, "A válaszadási idő lejárt."), 2, TimeUnit.MINUTES);
         }
     }
 
     @MessageMapping("/confirm-start-without-storage")
     public void confirmStartWithoutStorage(@Payload String payload) throws JsonProcessingException {
         JsonNode json = objectMapper.readTree(payload);
-        String quizCode = json.get("quizCode").asText();
-        String teacherId = json.get("teacherId").asText();
+        String quizCode = getTextField(json, "quizCode");
+        String teacherId = getTextField(json, "teacherId");
+        if (quizCode == null || teacherId == null) {
+            return;
+        }
 
-        // Kivesszük a függőben lévők közül
         PendingQuiz pendingQuiz = pendingQuizzes.remove(quizCode);
 
         if (pendingQuiz != null && Objects.equals(pendingQuiz.teacherId, teacherId)) {
             try {
-                // Ugyanazzal a quizCode-dal és quizId-val elindítjuk, de storage = null értékkel!
                 QuizManager.startNewQuiz(quizCode, pendingQuiz.quizId, pendingQuiz.teacherId, null);
-
-                // Elküldjük a kvíz kódot, mintha normálisan elindult volna
                 messagingTemplate.convertAndSend("/topic/teacher/" + pendingQuiz.teacherId + "/quiz-code", quizCode);
             } catch (Exception e) {
                 messagingTemplate.convertAndSend(
@@ -163,12 +266,16 @@ public class WebSocketController {
     @MessageMapping("/cancel-pending-quiz")
     public void cancelPendingQuiz(@Payload String payload) throws JsonProcessingException {
         JsonNode json = objectMapper.readTree(payload);
-        String quizCode = json.get("quizCode").asText();
-        String teacherId = json.get("teacherId").asText();
+        String quizCode = getTextField(json, "quizCode");
+        String teacherId = getTextField(json, "teacherId");
+        if (quizCode == null || teacherId == null) {
+            return;
+        }
 
         PendingQuiz pendingQuiz = pendingQuizzes.remove(quizCode);
         if (pendingQuiz != null && Objects.equals(pendingQuiz.teacherId, teacherId)) {
             deleteDirectory(pendingQuiz.storage);
+            messagingTemplate.convertAndSend("/topic/quiz/" + quizCode + "/error", "A tanár megszakította a kvízt.");
         }
     }
 
@@ -176,63 +283,108 @@ public class WebSocketController {
      * Diák csatlakozása a kvízhez.
      */
     @MessageMapping("/join-quiz")
-    public void joinQuiz(String quizCode) {
-        QuizManager.QuizSession session = quizManager.getQuizSession(quizCode);
-        if (session != null && session.isActive()) {
-            messagingTemplate.convertAndSend("/topic/quiz/" + quizCode, "Wait for other people to join");
-            //List<QuizManager.Question> questions = quizManager.getQuestionsForQuiz(session.getQuizId());
-            //messagingTemplate.convertAndSend("/topic/quiz/" + quizCode + "/questions", questions);
+    public void joinQuiz(@Payload String payload) {
+        String code = cleanCode(payload);
+        if (code.startsWith("{")) {
+            try {
+                JsonNode json = objectMapper.readTree(code);
+                String fromQuizCode = getTextField(json, "quizCode");
+                String fromFullCode = getTextField(json, "fullQuizCode");
+                if (fromQuizCode != null) {
+                    code = fromQuizCode.trim();
+                } else if (fromFullCode != null) {
+                    code = fromFullCode.trim();
+                }
+            } catch (JsonProcessingException ignored) {
+            }
+        }
+
+        boolean isPending = pendingQuizzes.containsKey(code);
+        QuizManager.QuizSession session = quizManager.getQuizSession(code);
+        boolean isActive = (session != null && session.isActive());
+
+        if (isPending || isActive) {
+            messagingTemplate.convertAndSend("/topic/quiz/" + code, "Wait for other people to join");
         } else {
-            messagingTemplate.convertAndSend("/topic/quiz/" + quizCode + "/error", "Érvénytelen kvíz kód.");
+            messagingTemplate.convertAndSend("/topic/quiz/" + code + "/error", "Érvénytelen kvíz kód.");
         }
     }
 
     @MessageMapping("/submit-answer")
     public void submitAnswer(@Payload String payload) throws JsonProcessingException {
         JsonNode json = objectMapper.readTree(payload);
-        String quizCode = json.get("fullQuizCode").asText();
-        String studentId = json.get("studentId").asText();
-        String answer = json.get("answer").asText();
+        String quizCode = getTextField(json, "fullQuizCode");
+        String studentId = getTextField(json, "studentId");
+        String answer = getAnswerField(json, "answer");
+        if (quizCode == null || studentId == null || studentId.isBlank() || answer == null) {
+            return;
+        }
+
         QuizManager.QuizSession session = quizManager.getQuizSession(quizCode);
-        if (session != null) {
-            System.out.print("new submission:"+ answer);
-            if (session.recordVote(studentId, answer)) {
-                messagingTemplate.convertAndSend("/topic/teacher/" + session.getTeacherId() + "/answers", session.getVotesSnapshot());
-                System.out.println(" J");
-            } else {
-                System.out.println(" - record vote failed");
+        if (session == null) {
+            return;
+        }
+
+        synchronized (session) {
+            if (!session.isActive()) {
+                return;
+            }
+            String[] correctAnswers = quizManager.getCorrectAnswers(quizCode);
+            String[] questionTypes = quizManager.getQuestionTypes(quizCode);
+            int currentIndex = quizManager.getNextQuestionID(quizCode) - 1;
+
+            if (currentIndex >= 0 && currentIndex < correctAnswers.length && currentIndex < questionTypes.length) {
+                System.out.println("new submission (" + questionTypes[currentIndex] + "): " + answer);
+                if (session.recordVote(studentId, answer, correctAnswers[currentIndex], questionTypes[currentIndex])) {
+                    messagingTemplate.convertAndSend("/topic/teacher/" + session.getTeacherId() + "/answers", session.getVotesSnapshot());
+                    System.out.println(" J");
+                } else {
+                    System.out.println(" - record vote failed");
+                }
             }
         }
     }
 
     @MessageMapping("/next-question")
     public void nextQuestion(@Payload String quizCode) {
-        QuizManager.QuizSession session = quizManager.getQuizSession(quizCode);
-        if (session != null) {
+        String code = cleanCode(quizCode);
+        QuizManager.QuizSession session = quizManager.getQuizSession(code);
+        if (session == null) {
+            return;
+        }
 
-            //itt csere es jo is lesz ++ torles az adatbazisbol es minden meg kellene legyen elvileg
+        synchronized (session) {
+            if (!session.isActive()) {
+                return;
+            }
 
-            String[] currentQuestion = quizManager.getQuizQuestions(quizCode);
-            String[][] possibleAnswers = quizManager.getQuizAnswers(quizCode);
-            String[] imgLinks = quizManager.getQuizImages(quizCode);
-            //String[] currentQuestion = {"Test question hardcoded, if you see this, something is wrong", "Masodik kerdes", "Harmadik kerdes megint hosszu, hogy jol lehessen tesztelni", "negyedik teszt kerdes kozepes", "Otodik eddig kimaradt" ,"utolso csumi csumi"};
-            //String[][] possibleAnswers = {{"egy", "egy", "hat", "het"}, {"masodik k", "valasz 2", "valasz 3", "valasz 5"}, {""}, {"a", "b", "c", "d"}, {"hehe", "alma", "citrom", "korte"}, {"qwe", "asd", "kjg", "asd"}};
-            //String[] imgLinks = {"https://picsum.photos/600/400", "https://picsum.photos/602/402", "https://picsum.photos/604/404", "https://picsum.photos/600/400", "", ""};
-            int currentIndex = quizManager.getNextQuestionID(quizCode);
+            String[] currentQuestion = quizManager.getQuizQuestions(code);
+            String[][] possibleAnswers = quizManager.getQuizAnswers(code);
+            String[] imgLinks = quizManager.getQuizImages(code);
+            String[] correctAnswers = quizManager.getCorrectAnswers(code);
+            String[] questionTypes = quizManager.getQuestionTypes(code);
+
+            int totalQuestions = currentQuestion.length;
+            int currentIndex = quizManager.getNextQuestionID(code);
 
             if (currentIndex > 0 && session.isPdfExportEnabled()) {
                 int prevIndex = currentIndex - 1;
-                String prevQuestion = currentQuestion[prevIndex];
-                String prevCorrect = (prevIndex < currentQuestion.length) ? quizManager.getCorrectAnswers(quizCode)[prevIndex] : "";
-                Map<String, Integer> votesSnapshot = session.getVotesSnapshot();
-                File storageDir = session.getStorage();
+                if (prevIndex < totalQuestions) {
+                    String prevQuestion = currentQuestion[prevIndex];
+                    String prevCorrect = (prevIndex < correctAnswers.length) ? correctAnswers[prevIndex] : "";
+                    Map<String, Integer> votesSnapshot = session.getVotesSnapshot();
+                    File storageDir = session.getStorage();
 
-                scheduler.submit(() -> fileService.appendQuestionToLocalReport(
-                        storageDir, currentIndex, prevQuestion, prevCorrect, votesSnapshot
-                ));
+                    scheduler.submit(() -> fileService.appendQuestionToLocalReport(
+                            storageDir, currentIndex, prevQuestion, prevCorrect, votesSnapshot
+                    ));
+                }
             }
 
-            if(currentIndex > currentQuestion.length-1) {
+            if (currentIndex >= totalQuestions
+                    || currentIndex >= possibleAnswers.length
+                    || currentIndex >= imgLinks.length
+                    || currentIndex >= questionTypes.length) {
                 if (session.isPdfExportEnabled()) {
                     File storageDir = session.getStorage();
                     String teacherId = session.getTeacherId();
@@ -249,91 +401,123 @@ public class WebSocketController {
                     });
                 }
 
-                quizManager.endQuiz(quizCode);
-                messagingTemplate.convertAndSend("/topic/quiz/" + quizCode + "/end", "");
+                List<QuizManager.StudentResult> results = session.getStudentResults();
+                quizManager.endQuiz(code);
+                messagingTemplate.convertAndSend("/topic/quiz/" + code + "/end", results);
             } else {
-                quizManager.setNextQuestionID(quizCode);
-                Question questionData = new Question(
+                quizManager.setNextQuestionID(code);
+                System.out.println("NEXT QUESTION [" + code + "] idx=" + currentIndex
+                        + " type=" + questionTypes[currentIndex]
+                        + " answers=" + Arrays.toString(possibleAnswers[currentIndex]));
+                Map<String, Object> questionData = buildQuestionPayload(
                         currentQuestion[currentIndex],
                         possibleAnswers[currentIndex],
-                        imgLinks[currentIndex]
+                        imgLinks[currentIndex],
+                        questionTypes[currentIndex]
                 );
-                session.resetVotesForQuestion(possibleAnswers[currentIndex]);
-                messagingTemplate.convertAndSend("/topic/quiz/" + quizCode + "/question" , questionData);
+                session.resetVotesForQuestion(possibleAnswers[currentIndex], questionTypes[currentIndex]);
+                session.startQuestionTimer();
+                messagingTemplate.convertAndSend("/topic/quiz/" + code + "/question", questionData);
                 messagingTemplate.convertAndSend("/topic/teacher/" + session.getTeacherId() + "/answers", session.getVotesSnapshot());
-                //quizManager.stepWithTestID();
             }
         }
     }
 
     @MessageMapping("/current-correct")
-    public void correctAnswer(String quizCode) {
-        QuizManager.QuizSession session = quizManager.getQuizSession(quizCode);
-        if (session != null) {
-            //String[] correctAnswers = {"het", "masodik k", "23", "c", "alma", "asd"};
-            String[] correctAnswers = quizManager.getCorrectAnswers(quizCode);
-            int currentIndex = quizManager.getNextQuestionID(quizCode)-1;
-            System.out.println("jelenlegi kerdesre a helyes valasz: "+correctAnswers[currentIndex]);
-            messagingTemplate.convertAndSend("/topic/quiz/" + quizCode + "/answers", correctAnswers[currentIndex]);
-            if(quizManager.getNextQuestionID(quizCode)<=correctAnswers.length) {
-//                quizManager.setNextQuestionID(quizCode);
-            } else {
-                quizManager.endQuiz(quizCode);
-                messagingTemplate.convertAndSend("/topic/quiz/" + quizCode + "/end", "");
+    public void correctAnswer(@Payload String quizCode) {
+        String code = cleanCode(quizCode);
+        QuizManager.QuizSession session = quizManager.getQuizSession(code);
+        if (session == null) {
+            return;
+        }
+
+        synchronized (session) {
+            if (!session.isActive()) {
+                return;
+            }
+            String[] correctAnswers = quizManager.getCorrectAnswers(code);
+            int currentIndex = quizManager.getNextQuestionID(code) - 1;
+
+            if (currentIndex >= 0 && currentIndex < correctAnswers.length) {
+                System.out.println("jelenlegi kerdesre a helyes valasz: " + correctAnswers[currentIndex]);
+                messagingTemplate.convertAndSend("/topic/quiz/" + code + "/answers", correctAnswers[currentIndex]);
             }
         }
     }
 
     @MessageMapping("/request-question")
-    public void reqQuestion(String quizCode) {
-        QuizManager.QuizSession session = quizManager.getQuizSession(quizCode);
+    public void reqQuestion(@Payload String quizCode) {
+        QuizManager.QuizSession session = quizManager.getQuizSession(cleanCode(quizCode));
         if (session != null) {
-            //String currentQuestion = "Test question hardcoded, if you see this, something is wrong";
-            //messagingTemplate.convertAndSend("/topic/quiz/" + quizCode + "/question" , currentQuestion);
+            // unused
         }
     }
 
-    @MessageMapping("/give-answer") // maybe merge these two similar functions later
+    @MessageMapping("/give-answer")
     public void giveAnswer(@Payload String payload) throws JsonProcessingException {
         JsonNode json = objectMapper.readTree(payload);
-        String quizCode = json.get("fullQuizCode").asText();
-        String studentId = json.get("studentId").asText();
-        String answer = json.get("answer").asText();
+        String quizCode = getTextField(json, "fullQuizCode");
+        String studentId = getTextField(json, "studentId");
+        String answer = getAnswerField(json, "answer");
+        if (quizCode == null || studentId == null || studentId.isBlank() || answer == null) {
+            return;
+        }
+
         QuizManager.QuizSession session = quizManager.getQuizSession(quizCode);
-        if (session != null) {
-            System.out.println("new submission:"+ answer);
-            session.recordTypedAnswer(studentId, answer);
-            messagingTemplate.convertAndSend("/topic/teacher/" + session.getTeacherId() + "/answers", session.getVotesSnapshot());
+        if (session == null) {
+            return;
+        }
+
+        synchronized (session) {
+            if (!session.isActive()) {
+                return;
+            }
+            String[] correctAnswers = quizManager.getCorrectAnswers(quizCode);
+            String[] questionTypes = quizManager.getQuestionTypes(quizCode);
+            int currentIndex = quizManager.getNextQuestionID(quizCode) - 1;
+
+            if (currentIndex >= 0 && currentIndex < correctAnswers.length && currentIndex < questionTypes.length) {
+                System.out.println("new submission (" + questionTypes[currentIndex] + "): " + answer);
+                session.recordTypedAnswer(studentId, answer, correctAnswers[currentIndex], questionTypes[currentIndex]);
+                messagingTemplate.convertAndSend("/topic/teacher/" + session.getTeacherId() + "/answers", session.getVotesSnapshot());
+            }
         }
     }
 
     @MessageMapping("/paused")
-    public void pause(String quizCode) {
-        QuizManager.QuizSession session = quizManager.getQuizSession(quizCode);
-        if (session != null) {//itt keress szebb modszert if az ifben nem tetszik
-            if(session.isPaused())
-                session.resume();//not protected or private
-            else
-                session.pause();//vulnerability
+    public void pause(@Payload String quizCode) {
+        QuizManager.QuizSession session = quizManager.getQuizSession(cleanCode(quizCode));
+        if (session != null) {
+            synchronized (session) {
+                if (session.isPaused()) {
+                    session.resume();
+                } else {
+                    session.pause();
+                }
+            }
         }
     }
 
     @MessageMapping("/status")
     public void status(@Payload String payload) throws JsonProcessingException {
         JsonNode json = objectMapper.readTree(payload);
-        String quizCode = json.get("fullQuizCode").asText();
-        String teacherId = json.get("teacherId").asText();
+        String quizCode = getTextField(json, "fullQuizCode");
+        String teacherId = getTextField(json, "teacherId");
+        if (quizCode == null || teacherId == null) {
+            return;
+        }
+
         QuizManager.QuizSession session = quizManager.getQuizSession(quizCode);
-        if (session != null && session.getTeacherId().equals(teacherId)) {
+        if (session != null && Objects.equals(session.getTeacherId(), teacherId)) {
             messagingTemplate.convertAndSend("/topic/teacher/" + session.getTeacherId() + "/answers", session.getVotesSnapshot());
         }
     }
 
     @MessageMapping("/result")
     public void result(String quizCode, String answer) {
-        QuizManager.QuizSession session = quizManager.getQuizSession(quizCode);
+        QuizManager.QuizSession session = quizManager.getQuizSession(cleanCode(quizCode));
         if (session != null) {
-
+            // unused
         }
     }
 
@@ -341,22 +525,10 @@ public class WebSocketController {
         private String quizId;
         private String teacherId;
 
-        // Getter és setter metódusok
-        public String getQuizId() {
-            return quizId;
-        }
-
-        public void setQuizId(String quizId) {
-            this.quizId = quizId;
-        }
-
-        public String getTeacherId() {
-            return teacherId;
-        }
-
-        public void setTeacherId(String teacherId) {
-            this.teacherId = teacherId;
-        }
+        public String getQuizId() { return quizId; }
+        public void setQuizId(String quizId) { this.quizId = quizId; }
+        public String getTeacherId() { return teacherId; }
+        public void setTeacherId(String teacherId) { this.teacherId = teacherId; }
     }
 
     public static class StorageWarningResponse {
@@ -371,5 +543,4 @@ public class WebSocketController {
         public String getQuizCode() { return quizCode; }
         public String getMessage() { return message; }
     }
-
 }

@@ -40,26 +40,63 @@ public class QuizController {
 
             // Enhanced question validation
             for (Question question : quizRequest.getQuestions()) {
-                // Modify validation for open questions
-                if (question.getType().equals("closed")) {
-                    if (question.getQuestionText() == null || question.getQuestionText().trim().isEmpty()) {
-                        return ResponseEntity.badRequest().body(Map.of("message","Closed questions must have a non-empty question text"));
-                    }
+                String type = question.getType();
+                String text = question.getQuestionText();
+                String correct = question.getCorrectAnswer();
+                var possible = question.getPossibleAnswers();
 
-                    if (question.getPossibleAnswers() == null || question.getPossibleAnswers().isEmpty()) {
-                        return ResponseEntity.badRequest().body(Map.of("message","Closed questions must have possible answers"));
-                    }
+                if (type == null || type.isBlank()) {
+                    return ResponseEntity.badRequest().body(Map.of("message", "Question type is required"));
+                }
+                if (text == null || text.trim().isEmpty()) {
+                    return ResponseEntity.badRequest().body(Map.of("message", type + " question must have non-empty question text"));
+                }
 
-                    if (question.getCorrectAnswer() == null || question.getCorrectAnswer().trim().isEmpty()) {
-                        return ResponseEntity.badRequest().body(Map.of("message","Closed questions must have a correct answer"));
+                switch (type) {
+                    case "closed" -> {
+                        if (possible == null || possible.size() < 2) {
+                            return ResponseEntity.badRequest().body(Map.of("message", "Closed questions must have at least 2 possible answers"));
+                        }
+                        if (correct == null || correct.trim().isEmpty() || !possible.contains(correct)) {
+                            return ResponseEntity.badRequest().body(Map.of("message", "Closed questions must have a valid correct answer matching one option"));
+                        }
                     }
-                } else if (question.getType().equals("open")) {
-                    if (question.getQuestionText() == null || question.getQuestionText().trim().isEmpty()) {
-                        return ResponseEntity.badRequest().body("Open questions must have a non-empty question text");
+                    case "open" -> {
+                        if (correct == null || correct.trim().isEmpty()) {
+                            return ResponseEntity.badRequest().body(Map.of("message", "Open questions must have a correct answer"));
+                        }
+                        if (possible == null || possible.isEmpty()) {
+                            question.setPossibleAnswers(java.util.List.of(correct));
+                        }
                     }
-
-                    if (question.getCorrectAnswer() == null || question.getCorrectAnswer().trim().isEmpty()) {
-                        return ResponseEntity.badRequest().body("Open questions must have a correct answer");
+                    case "truefalse" -> {
+                        if (correct == null || (!correct.equalsIgnoreCase("True") && !correct.equalsIgnoreCase("False"))) {
+                            return ResponseEntity.badRequest().body(Map.of("message", "True or False questions must have 'True' or 'False' as correct answer"));
+                        }
+                        if (possible == null || possible.size() != 2) {
+                            question.setPossibleAnswers(java.util.List.of("True", "False"));
+                        }
+                    }
+                    case "matching" -> {
+                        if (possible == null || possible.size() < 2 || possible.stream().anyMatch(a -> a == null || !a.contains(" -> "))) {
+                            return ResponseEntity.badRequest().body(Map.of("message", "Matching questions must have at least 2 valid pairs"));
+                        }
+                    }
+                    case "ordered" -> {
+                        if (possible == null || possible.size() < 3 || possible.stream().anyMatch(a -> a == null || a.trim().isEmpty())) {
+                            return ResponseEntity.badRequest().body(Map.of("message", "Ordered questions must have at least 3 non-empty answers"));
+                        }
+                    }
+                    case "filltheblanks" -> {
+                        if (!text.matches("(?s).*_{3,}.*")) {
+                            return ResponseEntity.badRequest().body(Map.of("message", "Fill the blanks question text must contain ___"));
+                        }
+                        if (possible == null || possible.isEmpty() || possible.stream().anyMatch(a -> a == null || a.trim().isEmpty())) {
+                            return ResponseEntity.badRequest().body(Map.of("message", "Fill the blanks must have a non-empty answer for each blank"));
+                        }
+                    }
+                    default -> {
+                        return ResponseEntity.badRequest().body(Map.of("message", "Unknown question type: " + type));
                     }
                 }
             }

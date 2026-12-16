@@ -51,6 +51,41 @@ public class userController {
         return ResponseEntity.ok(response);
     }
 
+    @PostMapping("/tempLoginSolution")
+    public ResponseEntity<?> tempLoginUser(@RequestBody UserRequest userRequest) {
+        String id = userRequest.getId();
+
+        if (id == null || id.trim().isEmpty()) {
+            return ResponseEntity.badRequest().body("ID cannot be null or empty");
+        }
+
+        try {
+            user = new User(id, true);
+        } catch (User.UserNotFoundException e) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(e.getMessage());
+        }
+
+        String token;
+        try {
+            Map<String, Object> claims = new HashMap<>();
+            claims.put("id", id);
+            claims.put("username", user.getUsername());
+            claims.put("teacherRole", user.getIsTeacher());
+            token = TokenUtil.generateToken(id, claims);//change
+        } catch (Exception e) {
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Token generation failed");
+        }
+
+        Map<String, String> response = new HashMap<>();
+        response.put("message", "You are logged in successfully.");
+        response.put("token", token);
+        response.put("username", user.getUsername());//not needed anymore
+        response.put("isTeacher", user.getIsTeacher().toString());//not needed anymore
+        response.put("image", user.getImage());//not needed anymore
+
+        return ResponseEntity.ok(response);
+    }
+
     @PostMapping("/setAvatar")
     public ResponseEntity<String> avatarSetting(@RequestHeader("Authorization") String authHeader, @RequestBody String newAvatar)
     {
